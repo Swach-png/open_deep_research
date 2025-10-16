@@ -14,6 +14,8 @@ class SearchAPI(Enum):
     ANTHROPIC = "anthropic"
     OPENAI = "openai"
     TAVILY = "tavily"
+    REDDIT = "reddit"
+    XAI = "xai"
     NONE = "none"
 
 class MCPConfig(BaseModel):
@@ -62,11 +64,11 @@ class Configuration(BaseModel):
         }
     )
     max_concurrent_research_units: int = Field(
-        default=5,
+        default=3,
         metadata={
             "x_oap_ui_config": {
                 "type": "slider",
-                "default": 5,
+                "default": 3,
                 "min": 1,
                 "max": 20,
                 "step": 1,
@@ -75,28 +77,30 @@ class Configuration(BaseModel):
         }
     )
     # Research Configuration
-    search_api: SearchAPI = Field(
-        default=SearchAPI.TAVILY,
+    search_api: List[SearchAPI] = Field(
+        default=[SearchAPI.REDDIT, SearchAPI.XAI],
         metadata={
             "x_oap_ui_config": {
-                "type": "select",
-                "default": "tavily",
-                "description": "Search API to use for research. NOTE: Make sure your Researcher Model supports the selected search API.",
+                "type": "multiselect",
+                "default": ["reddit", "xai"],
+                "description": "Search APIs to use for research. The agent can use multiple providers simultaneously.",
                 "options": [
                     {"label": "Tavily", "value": SearchAPI.TAVILY.value},
                     {"label": "OpenAI Native Web Search", "value": SearchAPI.OPENAI.value},
                     {"label": "Anthropic Native Web Search", "value": SearchAPI.ANTHROPIC.value},
+                    {"label": "Reddit", "value": SearchAPI.REDDIT.value},
+                    {"label": "X (via xAI)", "value": SearchAPI.XAI.value},
                     {"label": "None", "value": SearchAPI.NONE.value}
                 ]
             }
         }
     )
     max_researcher_iterations: int = Field(
-        default=6,
+        default=3,
         metadata={
             "x_oap_ui_config": {
                 "type": "slider",
-                "default": 6,
+                "default": 3,
                 "min": 1,
                 "max": 10,
                 "step": 1,
@@ -119,11 +123,11 @@ class Configuration(BaseModel):
     )
     # Model Configuration
     summarization_model: str = Field(
-        default="openai:gpt-4.1-mini",
+        default="google_genai:gemini-2.5-flash",
         metadata={
             "x_oap_ui_config": {
                 "type": "text",
-                "default": "openai:gpt-4.1-mini",
+                "default": "google_genai:gemini-2.5-flash",
                 "description": "Model for summarizing research results from Tavily search results"
             }
         }
@@ -151,11 +155,11 @@ class Configuration(BaseModel):
         }
     )
     research_model: str = Field(
-        default="openai:gpt-4.1",
+        default="google_genai:gemini-2.5-flash",
         metadata={
             "x_oap_ui_config": {
                 "type": "text",
-                "default": "openai:gpt-4.1",
+                "default": "google_genai:gemini-2.5-flash",
                 "description": "Model for conducting research. NOTE: Make sure your Researcher Model supports the selected search API."
             }
         }
@@ -171,11 +175,11 @@ class Configuration(BaseModel):
         }
     )
     compression_model: str = Field(
-        default="openai:gpt-4.1",
+        default="google_genai:gemini-2.5-flash",
         metadata={
             "x_oap_ui_config": {
                 "type": "text",
-                "default": "openai:gpt-4.1",
+                "default": "google_genai:gemini-2.5-flash",
                 "description": "Model for compressing research findings from sub-agents. NOTE: Make sure your Compression Model supports the selected search API."
             }
         }
@@ -191,11 +195,11 @@ class Configuration(BaseModel):
         }
     )
     final_report_model: str = Field(
-        default="openai:gpt-4.1",
+        default="google_genai:gemini-2.5-flash",
         metadata={
             "x_oap_ui_config": {
                 "type": "text",
-                "default": "openai:gpt-4.1",
+                "default": "google_genai:gemini-2.5-flash",
                 "description": "Model for writing the final report from all research findings"
             }
         }

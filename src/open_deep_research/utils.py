@@ -3,9 +3,16 @@
 import asyncio
 import logging
 import os
+import sys
 import warnings
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
+
+# Fix UTF-8 encoding for Windows console to prevent UnicodeEncodeError
+if sys.platform == 'win32':
+    import io
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
 
 import aiohttp
 from langchain.chat_models import init_chat_model
@@ -83,12 +90,42 @@ async def tavily_search(
     
     # Initialize summarization model with retry logic
     model_api_key = get_api_key_for_model(configurable.summarization_model, config)
-    summarization_model = init_chat_model(
-        model=configurable.summarization_model,
-        max_tokens=configurable.summarization_model_max_tokens,
-        api_key=model_api_key,
-        tags=["langsmith:nostream"]
-    ).with_structured_output(Summary).with_retry(
+    
+    # Create model based on provider
+    if configurable.summarization_model.startswith("openai:"):
+        from langchain_openai import ChatOpenAI
+        model_name = configurable.summarization_model.split(":", 1)[1]
+        summarization_model = ChatOpenAI(
+            model=model_name,
+            max_tokens=configurable.summarization_model_max_tokens,
+            openai_api_key=model_api_key
+        )
+    elif configurable.summarization_model.startswith("anthropic:"):
+        from langchain_anthropic import ChatAnthropic
+        model_name = configurable.summarization_model.split(":", 1)[1]
+        summarization_model = ChatAnthropic(
+            model=model_name,
+            max_tokens=configurable.summarization_model_max_tokens,
+            anthropic_api_key=model_api_key
+        )
+    elif configurable.summarization_model.startswith("google_genai:") or configurable.summarization_model.startswith("gemini:"):
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        model_name = configurable.summarization_model.split(":", 1)[1] if ":" in configurable.summarization_model else configurable.summarization_model
+        summarization_model = ChatGoogleGenerativeAI(
+            model=model_name,
+            max_output_tokens=configurable.summarization_model_max_tokens,
+            google_api_key=model_api_key
+        )
+    else:
+        # Fallback to OpenAI
+        from langchain_openai import ChatOpenAI
+        summarization_model = ChatOpenAI(
+            model=configurable.summarization_model,
+            max_tokens=configurable.summarization_model_max_tokens,
+            openai_api_key=model_api_key
+        )
+    
+    summarization_model = summarization_model.with_structured_output(Summary).with_retry(
         stop_after_attempt=configurable.max_structured_output_retries
     )
     
@@ -171,6 +208,394 @@ async def tavily_search_async(
     # Execute all search queries in parallel and return results
     search_results = await asyncio.gather(*search_tasks)
     return search_results
+
+##########################
+# Reddit Search Tool Utils
+##########################
+
+async def _reddit_get_access_token() -> Optional[str]:
+    """Get a Reddit access token using refresh token if available, else None.
+
+    Expects environment variables:
+    - REDDIT_CLIENT_ID
+    - REDDIT_CLIENT_SECRET
+    - REDDIT_USER_AGENT (optional, default provided)
+    - REDDIT_REFRESH_TOKEN (optional; if present, will be used)
+    """
+    import aiohttp
+
+    client_id = os.getenv("REDDIT_CLIENT_ID")
+    client_secret = os.getenv("REDDIT_CLIENT_SECRET")
+    user_agent = os.getenv("REDDIT_USER_AGENT", "ValyouuSocialTrends/0.1 (contact: swachhith.b@valyouu.com)")
+    refresh_token = os.getenv("REDDIT_REFRESH_TOKEN")
+
+    if not client_id or not client_secret or not refresh_token:
+        return None
+
+    token_url = "https://www.reddit.com/api/v1/access_token"
+    auth = aiohttp.BasicAuth(client_id, client_secret)
+    data = {"grant_type": "refresh_token", "refresh_token": refresh_token}
+    headers = {"User-Agent": user_agent}
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(token_url, data=data, headers=headers, auth=auth) as resp:
+                if resp.status != 200:
+                    return None
+                payload = await resp.json()
+                return payload.get("access_token")
+    except Exception:
+        return None
+
+
+@tool(description="Reddit search for trends and insights across subreddits and posts")
+async def reddit_search(
+    queries: List[str],
+    subreddits: Optional[List[str]] = None,
+    limit_per_query: Annotated[int, InjectedToolArg] = 10,
+    sort: Annotated[Literal["relevance", "hot", "top", "new", "comments"], InjectedToolArg] = "relevance",
+    time_filter: Annotated[Literal["hour", "day", "week", "month", "year", "all"], InjectedToolArg] = "all",
+) -> str:
+    """Search Reddit posts and aggregate basic insights.
+
+    Args:
+        queries: List of keywords/phrases to search
+        subreddits: Optional list of subreddits to restrict search
+        limit_per_query: Max results per query
+        sort: Reddit sort parameter
+        time_filter: Reddit time filter
+
+    Returns:
+        A plain text report of matched posts with basic metrics and links
+    """
+    import aiohttp
+
+    access_token = await _reddit_get_access_token()
+    if not access_token:
+        return (
+            "Reddit access not configured. Set REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, and "
+            "REDDIT_REFRESH_TOKEN in environment to enable Reddit search."
+        )
+
+    user_agent = os.getenv("REDDIT_USER_AGENT", "ValyouuSocialTrends/0.1 (contact: swachhith.b@valyouu.com)")
+    headers = {"Authorization": f"bearer {access_token}", "User-Agent": user_agent}
+
+    async def _search_single(query: str):
+        base_url = "https://oauth.reddit.com/search"
+        q = query if not subreddits else f"{query} subreddit:{' OR subreddit:'.join(subreddits)}"
+        params = {
+            "q": q,
+            "limit": str(limit_per_query),
+            "sort": sort,
+            "t": time_filter,
+            "type": "link",
+            "restrict_sr": "false",
+            "include_over_18": "on",
+        }
+        async with aiohttp.ClientSession() as session:
+            async with session.get(base_url, headers=headers, params=params) as resp:
+                if resp.status != 200:
+                    text = await resp.text()
+                    return [], f"Search error {resp.status}: {text}"
+                data = await resp.json()
+                children = data.get("data", {}).get("children", [])
+                results = []
+                for child in children:
+                    d = child.get("data", {})
+                    results.append({
+                        "title": d.get("title"),
+                        "subreddit": d.get("subreddit"),
+                        "score": d.get("score"),
+                        "num_comments": d.get("num_comments"),
+                        "permalink": f"https://reddit.com{d.get('permalink', '')}",
+                        "url": d.get("url_overridden_by_dest") or d.get("url"),
+                        "created_utc": d.get("created_utc"),
+                        "author": d.get("author"),
+                    })
+                return results, None
+
+    # Execute searches sequentially to respect rate limits
+    all_results = []
+    errors = []
+    for q in queries:
+        res, err = await _search_single(q)
+        if err:
+            errors.append(f"{q}: {err}")
+        all_results.extend([{**r, "query": q} for r in res])
+
+    if not all_results and errors:
+        return "\n".join(["Reddit search failed:"] + errors)
+
+    # Aggregate basic insights
+    by_subreddit: dict[str, dict[str, Any]] = {}
+    lines = ["Reddit Search Insights:\n"]
+    for r in all_results:
+        sr = r.get("subreddit") or "unknown"
+        if sr not in by_subreddit:
+            by_subreddit[sr] = {"posts": 0, "score_sum": 0, "comments_sum": 0}
+        by_subreddit[sr]["posts"] += 1
+        by_subreddit[sr]["score_sum"] += int(r.get("score") or 0)
+        by_subreddit[sr]["comments_sum"] += int(r.get("num_comments") or 0)
+
+    if by_subreddit:
+        lines.append("Subreddit Activity (posts | total score | total comments):")
+        for sr, agg in sorted(by_subreddit.items(), key=lambda kv: kv[1]["posts"], reverse=True):
+            lines.append(f"- r/{sr}: {agg['posts']} | {agg['score_sum']} | {agg['comments_sum']}")
+        lines.append("")
+
+    # Top posts
+    top_by_score = sorted(all_results, key=lambda r: int(r.get("score") or 0), reverse=True)[: min(10, len(all_results))]
+    if top_by_score:
+        lines.append("Top Posts by Score:")
+        for i, p in enumerate(top_by_score, start=1):
+            lines.append(f"{i}. [{p['title']}]({p['permalink']}) | r/{p['subreddit']} | score {p['score']} | {p['num_comments']} comments")
+        lines.append("")
+
+    # Return simple report
+    if errors:
+        lines.append("Warnings/Errors:")
+        lines.extend([f"- {e}" for e in errors])
+
+    return "\n".join(lines)
+
+##########################
+# xAI Search Tool Utils
+##########################
+@tool(description="Search X (formerly Twitter) using the xAI Live Search API.")
+async def xai_live_search(
+    query: str,
+    included_x_handles: Optional[List[str]] = None,
+    excluded_x_handles: Optional[List[str]] = None,
+    post_favorite_count: Optional[int] = None,
+    post_view_count: Optional[int] = None,
+    max_search_results: Annotated[int, InjectedToolArg] = 3
+) -> str:
+    """Perform a live search on X using the xAI API and returns a formatted response.
+
+    Requires XAI_API_KEY environment variable.
+    """
+    print("\n--- [xai_live_search] Tool Called ---")
+    print(f"  - Query: {query}")
+    print(f"  - Included Handles: {included_x_handles}")
+    print(f"  - Excluded Handles: {excluded_x_handles}")
+    print(f"  - Min Favorite Count: {post_favorite_count}")
+    print(f"  - Min View Count: {post_view_count}")
+    print(f"  - Max Results: {max_search_results}")
+    
+    try:
+        from xai_sdk import Client
+        from xai_sdk.chat import user
+        from xai_sdk.search import SearchParameters, x_source
+        from datetime import datetime, timedelta
+    except ImportError:
+        return "xai-sdk is not installed. Please `pip install xai-sdk` to use this tool."
+
+    api_key = os.getenv("XAI_API_KEY")
+    if not api_key:
+        return "XAI_API_KEY environment variable not set. This tool is disabled."
+
+    try:
+        client = Client(api_key=api_key)
+
+        # Construct x_source with filters
+        x_source_params = {}
+        if included_x_handles:
+            x_source_params["included_x_handles"] = included_x_handles
+        if excluded_x_handles:
+            x_source_params["excluded_x_handles"] = excluded_x_handles
+        if post_favorite_count is not None:
+            x_source_params["post_favorite_count"] = post_favorite_count
+        if post_view_count is not None:
+            x_source_params["post_view_count"] = post_view_count
+
+        # Calculate dynamic date range for the last week
+        to_date_obj = datetime.now()
+        from_date_obj = to_date_obj - timedelta(days=7)
+
+        # Construct SearchParameters
+        search_params = {
+            "mode": "on",
+            "max_search_results": max_search_results,
+            "sources": [x_source(**x_source_params)],
+            "from_date": from_date_obj,
+            "to_date": to_date_obj,
+            "return_citations": True
+        }
+        
+        print(f"\n[xai_live_search] Constructed Search Parameters:\n{search_params}")
+
+        chat = client.chat.create(
+            model="grok-4-fast-reasoning",
+            search_parameters=SearchParameters(**search_params),
+        )
+
+        chat.append(user(query))
+        response = await asyncio.to_thread(chat.sample)
+        
+        print(f"\n[xai_live_search] Raw API Response:\n{response}")
+
+        # Format the output
+        output_lines = [f"X Search Results for query: '{query}'\n"]
+        output_lines.append("--- Response Content ---")
+        output_lines.append(response.content)
+        output_lines.append("\n--- Citations ---")
+        if response.citations:
+            for i, citation in enumerate(response.citations, 1):
+                output_lines.append(f"[{i}] {citation}")
+        else:
+            output_lines.append("No citations provided.")
+        
+        usage = response.usage
+        if usage:
+            output_lines.append(f"\nUsage: {usage.num_sources_used} sources used.")
+
+        final_output = "\n".join(output_lines)
+        print(f"\n[xai_live_search] Formatted Output:\n{final_output}")
+        print("--- [xai_live_search] Tool Finished ---\n")
+        return final_output
+
+    except Exception as e:
+        import traceback
+        print(f"\n--- [xai_live_search] ERROR ---")
+        print(f"An error occurred while executing the xAI Live Search tool.")
+        print(f"Exception Type: {type(e).__name__}")
+        print(f"Exception Details: {e}")
+        print("Traceback:")
+        traceback.print_exc()
+        print("--- [xai_live_search] Tool Failed ---\n")
+        return f"An error occurred while using the xAI Live Search tool: {e}"
+
+def _parse_reddit_permalink(permalink: str) -> tuple[Optional[str], Optional[str]]:
+    """Extract subreddit and post_id from a Reddit permalink path or URL.
+
+    Accepts values like '/r/sub/comments/POSTID/slug', 'https://reddit.com/r/...', etc.
+    Returns (subreddit, post_id) or (None, None) if parsing fails.
+    """
+    try:
+        # Normalize to path only
+        if permalink.startswith("http://") or permalink.startswith("https://"):
+            try:
+                from urllib.parse import urlparse
+                path = urlparse(permalink).path
+            except Exception:
+                path = permalink
+        else:
+            path = permalink
+        parts = [p for p in path.split('/') if p]
+        # expect: r/<subreddit>/comments/<post_id>/...
+        for i in range(len(parts) - 3):
+            if parts[i] == 'r' and parts[i+2] == 'comments':
+                return parts[i+1], parts[i+3]
+    except Exception:
+        pass
+    return None, None
+
+@tool(description="Fetch and flatten Reddit comments for a specific post (by permalink or subreddit+post_id)")
+async def reddit_fetch_comments(
+    permalink: Optional[str] = None,
+    subreddit: Optional[str] = None,
+    post_id: Optional[str] = None,
+    sort: Annotated[Literal["confidence", "top", "new", "controversial", "old", "qa"], InjectedToolArg] = "top",
+    max_comments: Annotated[int, InjectedToolArg] = 200,
+    max_depth: Annotated[int, InjectedToolArg] = 5,
+) -> str:
+    """Fetch Reddit comments for a post and return a readable, indented transcript.
+
+    Provide either a full/partial post permalink (preferred) or both subreddit and post_id.
+    Limits output by max_comments and max_depth to keep responses manageable.
+    """
+    import aiohttp
+
+    # Resolve subreddit/post_id if provided via permalink
+    if permalink and (not subreddit or not post_id):
+        sr, pid = _parse_reddit_permalink(permalink)
+        subreddit = subreddit or sr
+        post_id = post_id or pid
+
+    if not subreddit or not post_id:
+        return (
+            "Missing target. Provide a post permalink, or both subreddit and post_id."
+        )
+
+    access_token = await _reddit_get_access_token()
+    if not access_token:
+        return (
+            "Reddit access not configured. Set REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, and "
+            "REDDIT_REFRESH_TOKEN in environment."
+        )
+
+    user_agent = os.getenv("REDDIT_USER_AGENT", "ValyouuSocialTrends/0.1 (contact: swachhith.b@valyouu.com)")
+    headers = {"Authorization": f"bearer {access_token}", "User-Agent": user_agent}
+
+    url = f"https://oauth.reddit.com/r/{subreddit}/comments/{post_id}"
+    params = {"sort": sort}
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, headers=headers, params=params) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                return f"Comment fetch error {resp.status}: {text}"
+            data = await resp.json()
+
+    try:
+        post_listing = data[0]["data"]["children"][0]["data"]
+        comments = data[1]["data"]["children"]
+    except Exception:
+        return "Unexpected Reddit response format while reading comments."
+
+    lines: list[str] = []
+    # Post header
+    lines.append("--- POST ---")
+    lines.append(f"Title: {post_listing.get('title')}")
+    lines.append(f"Subreddit: r/{post_listing.get('subreddit')}")
+    lines.append(f"Author: u/{post_listing.get('author')}")
+    lines.append(f"Score: {post_listing.get('score')}")
+    body = (post_listing.get('selftext') or '').strip()
+    if body:
+        # Trim very long bodies
+        snippet = body if len(body) <= 2000 else (body[:2000] + '...')
+        lines.append("Body:")
+        for bline in snippet.splitlines():
+            lines.append(f"  {bline}")
+    lines.append("")
+
+    # Comments traversal
+    lines.append("--- COMMENTS ---")
+    printed = 0
+
+    def _walk(children: list[dict], depth: int):
+        nonlocal printed
+        if depth > max_depth:
+            return
+        for child in children:
+            if printed >= max_comments:
+                return
+            kind = child.get("kind")
+            if kind == "more":
+                # collapsed branch indicator
+                lines.append(f"{'  ' * depth}└─ [more replies...]")
+                continue
+            data = child.get("data", {})
+            author = data.get("author", "[deleted]")
+            score = data.get("score", 0)
+            body = (data.get("body") or "[deleted]").strip()
+            lines.append(f"{'  ' * depth}└─ u/{author} (score: {score})")
+            for line in body.splitlines():
+                if printed >= max_comments:
+                    break
+                lines.append(f"{'  ' * (depth + 1)}| {line}")
+            lines.append("")
+            printed += 1
+            replies = data.get("replies")
+            if replies and isinstance(replies, dict):
+                _walk(replies.get("data", {}).get("children", []), depth + 1)
+
+    _walk(comments, 0)
+
+    if printed >= max_comments:
+        lines.append(f"[truncated after {max_comments} comments]")
+
+    return "\n".join(lines)
 
 async def summarize_webpage(model: BaseChatModel, webpage_content: str) -> str:
     """Summarize webpage content using AI model with timeout protection.
@@ -559,6 +984,30 @@ async def get_search_tool(search_api: SearchAPI):
         }
         return [search_tool]
         
+    elif search_api == SearchAPI.REDDIT:
+        # Reddit search and comments tools
+        search_tool = reddit_search
+        search_tool.metadata = {
+            **(search_tool.metadata or {}),
+            "type": "search",
+            "name": "reddit_search"
+        }
+        comments_tool = reddit_fetch_comments
+        comments_tool.metadata = {
+            **(comments_tool.metadata or {}),
+            "type": "comments",
+            "name": "reddit_fetch_comments"
+        }
+        return [search_tool, comments_tool]
+    elif search_api == SearchAPI.XAI:
+        # XAI search tool
+        search_tool = xai_live_search
+        search_tool.metadata = {
+            **(search_tool.metadata or {}),
+            "type": "search",
+            "name": "xai_live_search"
+        }
+        return [search_tool]
     elif search_api == SearchAPI.NONE:
         # No search functionality configured
         return []
@@ -575,14 +1024,22 @@ async def get_all_tools(config: RunnableConfig):
     Returns:
         List of all configured and available tools for research operations
     """
-    # Start with core research tools
-    tools = [tool(ResearchComplete), think_tool]
+    # Start with core research tools (no reflection tool; Reddit-only flow)
+    tools = [tool(ResearchComplete)]
     
     # Add configured search tools
     configurable = Configuration.from_runnable_config(config)
-    search_api = SearchAPI(get_config_value(configurable.search_api))
-    search_tools = await get_search_tool(search_api)
-    tools.extend(search_tools)
+    
+    # Get the list of configured search APIs
+    search_apis_config = configurable.search_api or []
+    if not isinstance(search_apis_config, list):
+        search_apis_config = [search_apis_config]
+
+    # Load tools for each configured search API
+    for api_config in search_apis_config:
+        search_api_enum = SearchAPI(get_config_value(api_config))
+        search_tools = await get_search_tool(search_api_enum)
+        tools.extend(search_tools)
     
     # Track existing tool names to prevent conflicts
     existing_tool_names = {
@@ -599,6 +1056,10 @@ async def get_all_tools(config: RunnableConfig):
 def get_notes_from_tool_calls(messages: list[MessageLikeRepresentation]):
     """Extract notes from tool call messages."""
     return [tool_msg.content for tool_msg in filter_messages(messages, include_types="tool")]
+
+##########################
+# API Key Utils
+##########################
 
 ##########################
 # Model Provider Native Websearch Utils
@@ -684,6 +1145,8 @@ def is_token_limit_exceeded(exception: Exception, model_name: str = None) -> boo
             provider = 'anthropic'
         elif model_str.startswith('gemini:') or model_str.startswith('google:'):
             provider = 'gemini'
+        elif model_str.startswith('xai:'): # Assuming a future convention
+            provider = 'xai'
     
     # Step 2: Check provider-specific token limit patterns
     if provider == 'openai':
@@ -825,7 +1288,7 @@ MODEL_TOKEN_LIMITS = {
     "bedrock:us.anthropic.claude-3-7-sonnet-20250219-v1:0": 200000,
     "bedrock:us.anthropic.claude-sonnet-4-20250514-v1:0": 200000,
     "bedrock:us.anthropic.claude-opus-4-20250514-v1:0": 200000,
-    "anthropic.claude-opus-4-1-20250805-v1:0": 200000,
+    "anthropic.claude-opus-4-1-20250805-v1:0": 200000
 }
 
 def get_model_token_limit(model_string):
@@ -901,17 +1364,32 @@ def get_api_key_for_model(model_name: str, config: RunnableConfig):
             return api_keys.get("OPENAI_API_KEY")
         elif model_name.startswith("anthropic:"):
             return api_keys.get("ANTHROPIC_API_KEY")
-        elif model_name.startswith("google"):
+        elif model_name.startswith("google") or model_name.startswith("gemini"):
             return api_keys.get("GOOGLE_API_KEY")
+        elif model_name.startswith("xai:"):
+            return api_keys.get("XAI_API_KEY")
         return None
     else:
         if model_name.startswith("openai:"): 
             return os.getenv("OPENAI_API_KEY")
         elif model_name.startswith("anthropic:"):
             return os.getenv("ANTHROPIC_API_KEY")
-        elif model_name.startswith("google"):
+        elif model_name.startswith("google") or model_name.startswith("gemini"):
             return os.getenv("GOOGLE_API_KEY")
+        elif model_name.startswith("xai:"):
+            return os.getenv("XAI_API_KEY")
         return None
+
+def get_xai_api_key(config: RunnableConfig):
+    """Get XAI API key from environment or config."""
+    should_get_from_config = os.getenv("GET_API_KEYS_FROM_CONFIG", "false")
+    if should_get_from_config.lower() == "true":
+        api_keys = config.get("configurable", {}).get("apiKeys", {})
+        if not api_keys:
+            return None
+        return api_keys.get("XAI_API_KEY")
+    else:
+        return os.getenv("XAI_API_KEY")
 
 def get_tavily_api_key(config: RunnableConfig):
     """Get Tavily API key from environment or config."""
